@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/webxterm/eduencrafters-lms/auth/internal/config"
+	"github.com/webxterm/eduencrafters-lms/auth/internal/logship"
 	"github.com/webxterm/eduencrafters-lms/auth/internal/mailer"
 	"github.com/webxterm/eduencrafters-lms/auth/internal/rbac"
 	"github.com/webxterm/eduencrafters-lms/auth/internal/security"
@@ -27,14 +29,25 @@ type Server struct {
 	cfg     *config.Config
 	mail    *mailer.Mailer
 	limiter *rateLimiter
+	ship    *logship.Shipper // activity and security events to the log-manager; nil when off
 
 	dummyHash string // bcrypt hash used to keep login timing constant for unknown accounts
 }
 
 func New(st *store.Store, cfg *config.Config) *Server {
 	dummy, _ := security.HashPassword(security.RandomToken(16))
-	return &Server{st: st, cfg: cfg, mail: mailer.New(st, cfg), limiter: newRateLimiter(), dummyHash: dummy}
+	return &Server{st: st, cfg: cfg, mail: mailer.New(st, cfg), limiter: newRateLimiter(), dummyHash: dummy,
+		ship: logship.New(cfg.LogManagerURL, cfg.LogIngestKey, "auth")}
 }
+
+// StartLogShipping starts sending events to the log-manager (no-op when it isn't configured).
+func (s *Server) StartLogShipping() { s.ship.Start() }
+
+// LogShippingOn reports whether events go to the log-manager.
+func (s *Server) LogShippingOn() bool { return s.ship != nil }
+
+// Close flushes queued log events.
+func (s *Server) Close(ctx context.Context) { s.ship.Close(ctx) }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -305,6 +318,7 @@ func (s *Server) authed(h authedHandler) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "Not signed in")
 			return
 		}
+		tagLog(w, p, p.Session.ActiveOrgID)
 		h(w, r, p)
 	}
 }
@@ -347,6 +361,7 @@ func (s *Server) orgPerm(perm string, h orgHandler) authedHandler {
 			writeErr(w, http.StatusForbidden, "This organization is suspended")
 			return
 		}
+		tagLog(w, p, &org.ID) // the request belongs to the organization in the path
 		h(w, r, p, org, perms)
 	}
 }
@@ -405,5 +420,63 @@ func (s *Server) audit(r *http.Request, p *principal, orgID *bson.ObjectID, acti
 	}
 	if _, err := s.st.Audit.InsertOne(context.WithoutCancel(r.Context()), e); err != nil {
 		slog.Warn("Audit log write failed", "err", err)
+	}
+
+	kind := "activity"
+	if strings.HasPrefix(action, "auth.") {
+		kind = "security"
+	}
+	le := logship.Entry{Kind: kind, Level: "info", Action: action, Target: target, Message: detail}
+	if orgID == nil && p != nil { // personal events (sign-in, password change) belong to the user's organization
+		if p.Session != nil && p.Session.ActiveOrgID != nil {
+			orgID = p.Session.ActiveOrgID
+		} else {
+			orgID = s.homeOrg(r.Context(), p.User)
+		}
+	}
+	s.shipEvent(r, p, orgID, le)
+}
+
+// homeOrg is the organization a user's personal events (sign-ins, password changes) are shown in:
+// the one they used last, else any they belong to. Super administrators have none.
+func (s *Server) homeOrg(ctx context.Context, u *store.User) *bson.ObjectID {
+	if u == nil || u.IsSuperAdmin {
+		return nil
+	}
+	if u.LastOrgID != nil {
+		return u.LastOrgID
+	}
+	m, err := store.FindOne[store.Membership](ctx, s.st.Memberships, bson.M{"userId": u.ID, "status": "active"})
+	if err != nil {
+		return nil
+	}
+	return &m.OrgID
+}
+
+// shipEvent sends one event to the log-manager with the request's IP, browser and request id.
+func (s *Server) shipEvent(r *http.Request, p *principal, orgID *bson.ObjectID, e logship.Entry) {
+	if s.ship == nil {
+		return
+	}
+	e.IP, e.UserAgent, e.RequestID = clientIP(r), r.UserAgent(), r.Header.Get("X-Request-ID")
+	if orgID != nil {
+		e.OrgID = orgID.Hex()
+	}
+	if p != nil && p.User != nil {
+		e.ActorID, e.ActorName = p.User.ID.Hex(), p.User.Name
+	}
+	s.ship.Send(e)
+}
+
+// tagLog tells the gateway who made this request, for its access log. The gateway strips these
+// headers before the response reaches the browser.
+func tagLog(w http.ResponseWriter, p *principal, orgID *bson.ObjectID) {
+	h := w.Header()
+	h.Set("X-Log-User-Id", p.User.ID.Hex())
+	h.Set("X-Log-User-Name", url.QueryEscape(p.User.Name))
+	if orgID != nil {
+		h.Set("X-Log-Org-Id", orgID.Hex())
+	} else {
+		h.Del("X-Log-Org-Id")
 	}
 }

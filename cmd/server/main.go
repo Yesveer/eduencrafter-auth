@@ -61,9 +61,17 @@ func main() {
 	slog.Info("CORS allow-list", "origins", cfg.AllowedOrigins)
 	cancel()
 
+	api := server.New(st, cfg)
+	if api.LogShippingOn() {
+		api.StartLogShipping()
+		slog.Info("Activity logs", "to", cfg.LogManagerURL)
+	} else {
+		slog.Warn("Activity logs go to this database only", "fix", "set LOG_MANAGER_URL and LOG_INGEST_KEY to send them to the log-manager")
+	}
+
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           server.New(st, cfg).Handler(),
+		Handler:           api.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -84,6 +92,7 @@ func main() {
 	sctx, scancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer scancel()
 	_ = srv.Shutdown(sctx)
+	api.Close(sctx) // send queued log events
 	_ = st.Client.Disconnect(sctx)
 	slog.Info("Stopped")
 }

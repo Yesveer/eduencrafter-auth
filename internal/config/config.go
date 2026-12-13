@@ -46,6 +46,10 @@ type Config struct {
 	SMTPUser   string
 	SMTPPass   string
 	SMTPFrom   string
+
+	// Optional: send activity and security events to the log-manager.
+	LogManagerURL string
+	LogIngestKey  string
 }
 
 // LoadDotEnv reads KEY=VALUE lines from path into the process environment without overriding existing variables.
@@ -147,5 +151,16 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("%w (generate one with: openssl rand -hex 32)", err)
 	}
 	c.EncryptionKey = key
+
+	c.LogManagerURL = strings.TrimRight(env("LOG_MANAGER_URL", ""), "/")
+	c.LogIngestKey = env("LOG_INGEST_KEY", "")
+	if c.LogManagerURL != "" {
+		if !strings.HasPrefix(c.LogManagerURL, "http://") && !strings.HasPrefix(c.LogManagerURL, "https://") {
+			return nil, fmt.Errorf("LOG_MANAGER_URL must be an http(s) URL, got %q", c.LogManagerURL)
+		}
+		if len(c.LogIngestKey) < 32 {
+			return nil, errors.New("LOG_INGEST_KEY must be set (at least 32 characters, the log-manager's INGEST_KEY) when LOG_MANAGER_URL is set")
+		}
+	}
 	return c, nil
 }

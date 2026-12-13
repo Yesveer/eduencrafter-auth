@@ -16,6 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/webxterm/eduencrafters-lms/auth/internal/bootstrap"
+	"github.com/webxterm/eduencrafters-lms/auth/internal/logship"
 	"github.com/webxterm/eduencrafters-lms/auth/internal/mailer"
 	"github.com/webxterm/eduencrafters-lms/auth/internal/security"
 	"github.com/webxterm/eduencrafters-lms/auth/internal/store"
@@ -54,6 +55,17 @@ func maskEmail(e string) string {
 	}
 	keep := min(2, at)
 	return e[:keep] + "••••" + e[at:]
+}
+
+// maskIdentifier hides most of an email or phone typed at sign-in, for logs.
+func maskIdentifier(id string) string {
+	if strings.Contains(id, "@") {
+		return maskEmail(id)
+	}
+	if len(id) > 4 {
+		return strings.Repeat("•", len(id)-4) + id[len(id)-4:]
+	}
+	return "••••"
 }
 
 func (s *Server) findUser(ctx context.Context, identifier string) (*store.User, error) {
@@ -310,6 +322,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	u, err := s.findUser(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		security.CheckPassword(s.dummyHash, in.Password) // equalize timing so unknown accounts aren't revealed
+		s.shipEvent(r, nil, nil, logship.Entry{Kind: "security", Level: "warn", Action: "auth.login_failed", Target: maskIdentifier(id), Message: "No account with this email or phone"})
 		writeFieldErr(w, http.StatusUnauthorized, "password", bad)
 		return
 	}
@@ -319,22 +332,28 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if u.LockedUntil != nil && time.Now().Before(*u.LockedUntil) {
 		mins := int(time.Until(*u.LockedUntil).Minutes()) + 1
+		s.shipEvent(r, nil, s.homeOrg(ctx, u), logship.Entry{Kind: "security", Level: "warn", Action: "auth.login_blocked", Target: u.Email, Message: "Sign-in attempt while the account is locked"})
 		writeErr(w, http.StatusLocked, fmt.Sprintf("Too many failed attempts. Try again in %d minute(s) or reset your password.", mins))
 		return
 	}
 	pol := s.policy(ctx)
 	if !security.CheckPassword(u.PasswordHash, in.Password) {
 		upd := bson.M{"$inc": bson.M{"failedLogins": 1}}
+		ev := logship.Entry{Kind: "security", Level: "warn", Action: "auth.login_failed", Target: u.Email, Message: fmt.Sprintf("Wrong password (attempt %d of %d)", u.FailedLogins+1, pol.MaxFailedLogins)}
 		if u.FailedLogins+1 >= pol.MaxFailedLogins {
 			// lock and reset the counter (a single $set: $inc and $set on one field would conflict)
 			upd = bson.M{"$set": bson.M{"lockedUntil": time.Now().Add(time.Duration(pol.LockoutMinutes) * time.Minute), "failedLogins": 0}}
+			ev.Action, ev.Level = "auth.account_locked", "error"
+			ev.Message = fmt.Sprintf("Locked for %d minute(s) after %d wrong passwords", pol.LockoutMinutes, pol.MaxFailedLogins)
 		}
+		s.shipEvent(r, nil, s.homeOrg(ctx, u), ev)
 		_, _ = s.st.Users.UpdateOne(ctx, bson.M{"_id": u.ID}, upd)
 		writeFieldErr(w, http.StatusUnauthorized, "password", bad)
 		return
 	}
 	switch u.Status {
 	case store.UserDisabled:
+		s.shipEvent(r, nil, s.homeOrg(ctx, u), logship.Entry{Kind: "security", Level: "warn", Action: "auth.login_blocked", Target: u.Email, Message: "Sign-in attempt on a disabled account"})
 		writeErr(w, http.StatusForbidden, "Your account has been disabled. Please contact your administrator.")
 		return
 	case store.UserPending:

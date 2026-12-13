@@ -57,6 +57,7 @@ Set `LOG_FORMAT=json` to get JSON logs for a log aggregator. `LOG_LEVEL` can be 
 | `DEV_LOG_OTP` | `false` | **Development only.** When no SMTP is set up, OTPs and temporary passwords are written to the log |
 | `SMTP_*` | | Optional fallback. SMTP is normally set from **Global Settings → Email** in the UI, which takes priority |
 | `LOG_FORMAT` / `LOG_LEVEL` | `text` / `info` | |
+| `LOG_MANAGER_URL` / `LOG_INGEST_KEY` | empty | Optional. Sends activity and security events to the [log-manager](../log-manager/README.md), in the background. Events: every audited change, sign-in, failed sign-in, blocked sign-in, account locked, password change or reset. The key equals the log-manager's `INGEST_KEY`. Events are still written to `audit_logs` here. |
 
 ## User management flows
 
